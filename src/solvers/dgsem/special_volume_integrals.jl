@@ -88,7 +88,8 @@ const VolumeIntegralEntropyCorrection = VolumeIntegralAdaptive{<:IndicatorEntrop
 function get_element_variables_volume_integral!(element_variables, u, mesh, equations,
                                                 volume_integral::VolumeIntegralEntropyCorrection,
                                                 dg, cache)
-    element_variables[:indicator_shock_capturing] = volume_integral.indicator.cache.alpha
+    alpha = entropy_correction_alpha(volume_integral.indicator)
+    element_variables[:indicator_shock_capturing] = alpha
     return nothing
 end
 
@@ -99,7 +100,7 @@ end
 function resize_cache_volume_integral!(cache, mesh,
                                        volume_integral::VolumeIntegralEntropyCorrection,
                                        dg, new_size)
-    resize!(volume_integral.indicator.cache.alpha, new_size)
+    resize!(entropy_correction_alpha(volume_integral.indicator), new_size)
 
     return nothing
 end
@@ -108,8 +109,25 @@ function check_axes_volume_integral(mesh, equations,
                                     volume_integral::VolumeIntegralEntropyCorrection,
                                     dg::DGSEM, cache)
     (; indicator) = volume_integral
-    check_axes(indicator.cache.alpha, (eachelement(dg, cache),))
-    check_axes_volume_integral_values_threaded(indicator, mesh, equations, dg)
+    override = indicator.cache.override[]
+    if override === nothing
+        check_axes_entropy_correction(indicator.cache.alpha,
+                                      indicator.cache.volume_integral_values_threaded,
+                                      mesh, equations, dg, cache)
+    else
+        check_axes_entropy_correction(override.alpha,
+                                      override.volume_integral_values_threaded,
+                                      mesh, equations, dg, cache)
+    end
+
+    return nothing
+end
+
+function check_axes_entropy_correction(alpha, volume_integral_values_threaded,
+                                       mesh, equations, dg::DGSEM, cache)
+    check_axes(alpha, (eachelement(dg, cache),))
+    check_axes_volume_integral_values_threaded(volume_integral_values_threaded,
+                                               mesh, equations, dg)
 
     return nothing
 end
@@ -141,29 +159,89 @@ end
 
 # The entropy correction volume integrals store the result of `volume_integral_default`
 # in the thread-local storage `volume_integral_values_threaded` of their
-# `IndicatorEntropyCorrection` while computing `volume_integral_stabilized`. This
-# storage is created with the indicator, i.e., without knowing the mesh, and has the
-# shape of `du` for a single element with the number of spatial dimensions of the
-# equations. Thus, the mesh must have the same number of spatial dimensions.
+# `IndicatorEntropyCorrection` while computing `volume_integral_stabilized`. The
+# indicator is constructed before the semidiscretization, so that storage is only a
+# placeholder (`real(basis)`, `ndims(equations)`, `nnodes(basis)`). Replace it when it
+# does not match the semidiscretization: solution element type `uEltype`, `ndims(mesh)`
+# (which can differ from `ndims(equations)`, e.g. a 2D manifold with 3D equations in
+# TrixiAtmo.jl), `nvariables(equations)`, and `nnodes(dg)`.
 function create_cache_volume_integral(mesh, equations,
                                       volume_integral::Union{VolumeIntegralEntropyCorrection,
                                                              VolumeIntegralEntropyCorrectionShockCapturingCombined},
                                       dg::DGSEM, cache_containers, uEltype)
-    if ndims(mesh) != ndims(equations)
-        throw(ArgumentError("`VolumeIntegralAdaptive` with an `IndicatorEntropyCorrection` " *
-                            "or `IndicatorEntropyCorrectionShockCapturingCombined` " *
-                            "requires the mesh and the equations to have the same " *
-                            "number of spatial dimensions, but got " *
-                            "ndims(mesh) = $(ndims(mesh)) and " *
-                            "ndims(equations) = $(ndims(equations))."))
+    indicator = indicator_entropy_correction(volume_integral)
+    if entropy_correction_storage_mismatch(indicator, mesh, equations, dg, uEltype)
+        # `Val` makes the array rank a compile-time constant (`Array{T, N}`).
+        values = allocate_entropy_correction_values(Val(ndims(mesh)), uEltype,
+                                                    nvariables(equations), nnodes(dg))
+        indicator.cache.override[] = (; alpha = Vector{uEltype}(),
+                                      volume_integral_values_threaded = values)
     end
 
     return NamedTuple()
 end
 
+function indicator_entropy_correction(volume_integral::VolumeIntegralEntropyCorrection)
+    return volume_integral.indicator
+end
+
+function indicator_entropy_correction(volume_integral::VolumeIntegralEntropyCorrectionShockCapturingCombined)
+    return volume_integral.indicator.indicator_entropy_correction
+end
+
+# Blending factors actually written by the volume integral. `resize!` and I/O must use
+# these, not the placeholder allocated from `basis`.
+function entropy_correction_alpha(indicator::IndicatorEntropyCorrection)
+    override = indicator.cache.override[]
+    return override === nothing ? indicator.cache.alpha : override.alpha
+end
+
+function entropy_correction_storage_mismatch(indicator::IndicatorEntropyCorrection,
+                                             mesh, equations, dg, uEltype)
+    (; alpha, volume_integral_values_threaded) = indicator.cache
+    ndims_mesh = ndims(mesh)
+    if eltype(alpha) !== uEltype || isempty(volume_integral_values_threaded)
+        return true
+    end
+    values = first(volume_integral_values_threaded)
+    if eltype(values) !== uEltype || ndims(values) != ndims_mesh + 1 ||
+       size(values, 1) != nvariables(equations)
+        return true
+    end
+    nnodes_ = nnodes(dg)
+    for d in 2:(ndims_mesh + 1)
+        if size(values, d) != nnodes_
+            return true
+        end
+    end
+
+    return false
+end
+
+function allocate_entropy_correction_values(::Val{NDIMS}, ::Type{uEltype}, nvars,
+                                            nnodes_) where {NDIMS, uEltype}
+    AT = Array{uEltype, NDIMS + 1}
+    return AT[AT(undef, nvars, ntuple(_ -> nnodes_, NDIMS)...)
+              for _ in 1:Threads.maxthreadid()]
+end
+
 function check_axes_volume_integral_values_threaded(indicator::IndicatorEntropyCorrection,
                                                     mesh, equations, dg::DGSEM)
-    check_axes_threaded(indicator.cache.volume_integral_values_threaded,
+    override = indicator.cache.override[]
+    if override === nothing
+        values = indicator.cache.volume_integral_values_threaded
+        check_axes_volume_integral_values_threaded(values, mesh, equations, dg)
+    else
+        check_axes_volume_integral_values_threaded(override.volume_integral_values_threaded,
+                                                   mesh, equations, dg)
+    end
+
+    return nothing
+end
+
+function check_axes_volume_integral_values_threaded(volume_integral_values_threaded,
+                                                    mesh, equations, dg::DGSEM)
+    check_axes_threaded(volume_integral_values_threaded,
                         (eachvariable(equations),
                          ntuple(_ -> eachnode(dg), Val(ndims(mesh)))...))
 

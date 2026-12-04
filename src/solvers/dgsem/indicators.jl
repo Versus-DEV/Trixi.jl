@@ -443,8 +443,11 @@ function IndicatorEntropyCorrection(equations::AbstractEquations,
     return IndicatorEntropyCorrection{typeof(cache), typeof(scaling)}(cache, scaling)
 end
 
-# this method is used when the indicator is constructed as for
-# shock-capturing volume integrals.
+# Placeholder storage. The indicator is built before the semidiscretization, so this
+# uses `real(basis)` and `ndims(equations)`. `create_cache_volume_integral` replaces it
+# (via `cache.override`) when the solution element type, the mesh dimension, the number
+# of variables, or the number of nodes differs. One indicator still has one cache: using
+# the same indicator for several volume integrals shares that cache.
 function create_cache_indicator(::Type{IndicatorEntropyCorrection},
                                 equations::AbstractEquations{NDIMS, NVARS},
                                 basis::LobattoLegendreBasis) where {NDIMS, NVARS}
@@ -459,7 +462,11 @@ function create_cache_indicator(::Type{IndicatorEntropyCorrection},
     # stores the blending coefficients
     alpha = Vector{uEltype}()
 
-    return (; alpha, volume_integral_values_threaded)
+    # `nothing`, or `(; alpha, volume_integral_values_threaded)` allocated from the
+    # semidiscretization. A `Ref` so the replacement can change element type and rank.
+    override = Ref{Any}(nothing)
+
+    return (; alpha, volume_integral_values_threaded, override)
 end
 
 function Base.show(io::IO, indicator::IndicatorEntropyCorrection)

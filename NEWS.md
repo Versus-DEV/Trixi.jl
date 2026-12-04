@@ -42,6 +42,12 @@ for human readability.
   on `DGMultiMesh` ([#3324]).
 
 #### Changed
+- `IndicatorEntropyCorrection` thread-local volume-integral storage now follows the
+  semidiscretization: the solution element type `uEltype` and `ndims(mesh)`, together
+  with `nvariables(equations)` and `nnodes(dg)`. A real type other than `real(basis)`
+  works, and so do TrixiAtmo-style setups whose equations and mesh differ in dimension
+  (`P4estMesh{2}` with `AbstractEquations{3}`). The constructor still allocates a
+  placeholder from `basis` and `equations` ([#3433]).
 - Fixes non-periodic boundary conditions for `FDSBP` solvers on `TreeMesh{1}` and
   `TreeMesh{2}`, which failed with a `MethodError` since v0.15.7 ([#3490]).
 - `SurfaceIntegralUpwind(splitting)` now returns the equivalent

@@ -107,15 +107,30 @@ Base.@propagate_inbounds function volume_integral_kernel!(du, u, element, MeshT,
     return nothing
 end
 
+# Uses the placeholder arrays from the constructor. Correct when they already match
+# the semidiscretization (`cache.override[] === nothing`), including on the
+# KernelAbstractions fallback, which calls this method once per element.
 Base.@propagate_inbounds function volume_integral_kernel!(du, u, element, MeshT,
                                                           have_nonconservative_terms,
                                                           equations,
                                                           volume_integral::VolumeIntegralEntropyCorrection,
                                                           dg::DGSEM, cache)
+    volume_integral_kernel!(du, u, element, MeshT,
+                            have_nonconservative_terms, equations,
+                            volume_integral,
+                            volume_integral.indicator.cache.alpha,
+                            volume_integral.indicator.cache.volume_integral_values_threaded,
+                            dg, cache)
+end
+
+Base.@propagate_inbounds function volume_integral_kernel!(du, u, element, MeshT,
+                                                          have_nonconservative_terms,
+                                                          equations,
+                                                          volume_integral::VolumeIntegralEntropyCorrection,
+                                                          alpha, du_element_threaded,
+                                                          dg::DGSEM, cache)
     @unpack volume_integral_default, volume_integral_stabilized, indicator = volume_integral
     @unpack scaling = indicator
-    @unpack alpha = indicator.cache
-    du_element_threaded = indicator.cache.volume_integral_values_threaded
 
     # run default volume integral
     volume_integral_kernel!(du, u, element, MeshT,
@@ -184,6 +199,60 @@ Base.@propagate_inbounds function volume_integral_kernel!(du, u, element, MeshT,
     else
         # No entropy correction needed, i.e., pure default volume integral
         alpha[element] = zero(eltype(alpha))
+    end
+
+    return nothing
+end
+
+# Select the placeholder or the semidiscretization storage once, then run a loop
+# specialized on those arrays. Branching inside the element kernel would make the
+# common path type-unstable.
+function calc_volume_integral!(backend::Nothing, du, u, mesh,
+                               have_nonconservative_terms, equations,
+                               volume_integral::VolumeIntegralEntropyCorrection,
+                               dg::DGSEM, cache)
+    override = volume_integral.indicator.cache.override[]
+    if override === nothing
+        alpha = volume_integral.indicator.cache.alpha
+        values = volume_integral.indicator.cache.volume_integral_values_threaded
+        calc_volume_integral_entropy_correction!(du, u, mesh,
+                                                 have_nonconservative_terms, equations,
+                                                 volume_integral, alpha, values,
+                                                 dg, cache)
+    else
+        calc_volume_integral_entropy_correction!(du, u, mesh,
+                                                 have_nonconservative_terms, equations,
+                                                 volume_integral, override.alpha,
+                                                 override.volume_integral_values_threaded,
+                                                 dg, cache)
+    end
+
+    return nothing
+end
+
+function calc_volume_integral_entropy_correction!(du, u, mesh,
+                                                  have_nonconservative_terms, equations,
+                                                  volume_integral, alpha,
+                                                  volume_integral_values_threaded,
+                                                  dg::DGSEM, cache)
+    # We explicitly check whether the input arrays have the assumed sizes so
+    # that we can use `@inbounds` below to improve the performance.
+    @boundscheck begin
+        check_axes(u, mesh, equations, dg, cache)
+        check_axes(du, mesh, equations, dg, cache)
+        # Required, e.g., for the `contravariant_vectors` of curvilinear meshes
+        check_axes(cache.elements, equations, dg, cache)
+        check_axes_volume_integrals(mesh, equations, volume_integral, dg, cache)
+        check_axes_aux(get_aux_vars(cache), equations, dg, cache)
+    end
+
+    MeshT = typeof(mesh)
+    @threaded for element in eachelement(dg, cache)
+        @inbounds volume_integral_kernel!(du, u, element, MeshT,
+                                          have_nonconservative_terms, equations,
+                                          volume_integral, alpha,
+                                          volume_integral_values_threaded,
+                                          dg, cache)
     end
 
     return nothing
@@ -324,10 +393,32 @@ function calc_volume_integral!(backend::Nothing, du, u, mesh,
                                have_nonconservative_terms, equations,
                                volume_integral::VolumeIntegralEntropyCorrectionShockCapturingCombined,
                                dg::DGSEM, cache)
+    (; indicator) = volume_integral
+    (; indicator_entropy_correction) = indicator
+    override = indicator_entropy_correction.cache.override[]
+    if override === nothing
+        values = indicator_entropy_correction.cache.volume_integral_values_threaded
+        calc_volume_integral_ec_shock_capturing!(du, u, mesh,
+                                                 have_nonconservative_terms, equations,
+                                                 volume_integral, values, dg, cache)
+    else
+        calc_volume_integral_ec_shock_capturing!(du, u, mesh,
+                                                 have_nonconservative_terms, equations,
+                                                 volume_integral,
+                                                 override.volume_integral_values_threaded,
+                                                 dg, cache)
+    end
+
+    return nothing
+end
+
+function calc_volume_integral_ec_shock_capturing!(du, u, mesh,
+                                                  have_nonconservative_terms, equations,
+                                                  volume_integral, du_element_threaded,
+                                                  dg::DGSEM, cache)
     (; volume_integral_default, volume_integral_stabilized, indicator) = volume_integral
-    (; indicator_entropy_correction, indicator_shock_capturing) = indicator
-    (; scaling) = indicator_entropy_correction
-    du_element_threaded = indicator_entropy_correction.cache.volume_integral_values_threaded
+    (; indicator_shock_capturing) = indicator
+    (; scaling) = indicator.indicator_entropy_correction
 
     # Calculate DG-FV blending factors α a-priori for: u_{DG-FV} = u_DG * (1 - α) + u_FV * α
     # Note that we also reuse the `alpha_shock_capturing` array to store the indicator values for visualization.
