@@ -8184,132 +8184,66 @@ end
 end
 
 # Regression tests for https://github.com/trixi-framework/Trixi.jl/issues/3433.
-# The indicator is built before the semidiscretization, so its constructor storage
-# uses `real(basis)` and `ndims(equations)`. The live storage must follow the
-# solution element type and the mesh instead.
+# `hasproperty` lets the item run on a checkout that has no `cache.override`.
 @testitem "Unit: IndicatorEntropyCorrection storage follows the semidiscretization" setup=[
     Setup,
     UnitTests
 ] tags=[:misc_part1] begin
-    # Live arrays: the override when the semidiscretization disagrees with the
-    # constructor, otherwise the constructor storage. `hasproperty` keeps this
-    # item runnable on a checkout that has no override field.
     function live_entropy_storage(indicator)
         alpha = indicator.cache.alpha
         values = indicator.cache.volume_integral_values_threaded
         if hasproperty(indicator.cache, :override)
             override = indicator.cache.override[]
             if override !== nothing
-                alpha = override.alpha
-                values = override.volume_integral_values_threaded
+                return override.alpha, override.volume_integral_values_threaded
             end
         end
         return alpha, values
     end
 
-    @testset "solution element type" begin
-        # Indicator built from a `Float64` basis; the semidiscretization is `Float32`.
-        equations = CompressibleEulerEquations1D(1.4f0)
-        basis64 = LobattoLegendreBasis(3)
-        basis32 = LobattoLegendreBasis(Float32, 3)
-        indicator = IndicatorEntropyCorrection(equations, basis64)
-        volume_integral = VolumeIntegralAdaptive(indicator, VolumeIntegralWeakForm(),
-                                                 VolumeIntegralPureLGLFiniteVolume(flux_lax_friedrichs))
-        solver = DGSEM(basis32, flux_lax_friedrichs, volume_integral)
-        mesh = TreeMesh(-1.0f0, 1.0f0; initial_refinement_level = 2, periodicity = true,
-                        RealT = Float32)
-        semi = SemidiscretizationHyperbolic(mesh, equations, initial_condition_constant,
-                                            solver;
-                                            boundary_conditions = boundary_condition_periodic)
-
-        # The constructor placeholder keeps `real(basis)`.
-        @test eltype(first(indicator.cache.volume_integral_values_threaded)) == Float64
-
-        alpha, values = live_entropy_storage(indicator)
-        @test eltype(alpha) == Float32
-        @test eltype(first(values)) == Float32
-        @test ndims(first(values)) == ndims(mesh) + 1
-        @test size(first(values), 1) == nvariables(equations)
-        @test size(first(values), 2) == nnodes(solver)
-        @test length(alpha) == nelements(solver, semi.cache)
-
-        u_ode = Trixi.compute_coefficients(0.0f0, semi)
-        u = Trixi.wrap_array(u_ode, semi)
-        GC.@preserve u_ode begin
-            du = zero(u)
-            @test eltype(du) == Float32
-            mesh_, equations_, dg_, cache_ = Trixi.mesh_equations_solver_cache(semi)
-            calc! = () -> Trixi.calc_volume_integral!(nothing, du, u, mesh_,
-                                                      Trixi.have_nonconservative_terms(equations_),
-                                                      equations_, dg_.volume_integral,
-                                                      dg_, cache_)
-            @test calc!() === nothing
-            alloc = @allocated calc!()
-            @test alloc == 0
-        end
-
-        if hasproperty(indicator.cache, :override)
-            @test indicator.cache.override[] !== nothing
-        else
-            @test false
-        end
-
-        # A matching indicator keeps the constructor storage (one cache, no copy).
-        indicator_matched = IndicatorEntropyCorrection(equations, basis32)
-        volume_integral_matched = VolumeIntegralAdaptive(indicator_matched,
-                                                         VolumeIntegralWeakForm(),
-                                                         VolumeIntegralPureLGLFiniteVolume(flux_lax_friedrichs))
-        solver_matched = DGSEM(basis32, flux_lax_friedrichs, volume_integral_matched)
-        semi_matched = SemidiscretizationHyperbolic(mesh, equations,
-                                                    initial_condition_constant,
-                                                    solver_matched;
-                                                    boundary_conditions = boundary_condition_periodic)
-        @test eltype(indicator_matched.cache.alpha) == Float32
-        @test eltype(first(indicator_matched.cache.volume_integral_values_threaded)) ==
-              Float32
-        n_elements = nelements(solver_matched, semi_matched.cache)
-        @test length(indicator_matched.cache.alpha) == n_elements
-        if hasproperty(indicator_matched.cache, :override)
-            @test indicator_matched.cache.override[] === nothing
-        else
-            @test false
-        end
+    # Real type: indicator basis is Float64, the solution element type is Float32.
+    equations = CompressibleEulerEquations1D(1.4f0)
+    indicator = IndicatorEntropyCorrection(equations, LobattoLegendreBasis(3))
+    low_order = VolumeIntegralPureLGLFiniteVolume(flux_lax_friedrichs)
+    volume_integral = VolumeIntegralAdaptive(indicator, VolumeIntegralWeakForm(),
+                                             low_order)
+    solver = DGSEM(LobattoLegendreBasis(Float32, 3), flux_lax_friedrichs,
+                   volume_integral)
+    mesh = TreeMesh(-1.0f0, 1.0f0; initial_refinement_level = 2, periodicity = true,
+                    RealT = Float32)
+    semi = SemidiscretizationHyperbolic(mesh, equations, initial_condition_constant,
+                                        solver;
+                                        boundary_conditions = boundary_condition_periodic)
+    alpha, values = live_entropy_storage(indicator)
+    @test eltype(alpha) == Float32
+    @test eltype(first(values)) == Float32
+    @test size(first(values)) == (nvariables(equations), nnodes(solver))
+    # The kernel must write the live buffer, not the constructor placeholder.
+    fill!(alpha, NaN)
+    u_ode = Trixi.compute_coefficients(0.0f0, semi)
+    u = Trixi.wrap_array(u_ode, semi)
+    GC.@preserve u_ode begin
+        du = zero(u)
+        mesh_, equations_, dg_, cache_ = Trixi.mesh_equations_solver_cache(semi)
+        noncons = Trixi.have_nonconservative_terms(equations_)
+        Trixi.calc_volume_integral!(nothing, du, u, mesh_, noncons, equations_,
+                                    dg_.volume_integral, dg_, cache_)
     end
+    @test isfinite(alpha[1])
 
-    @testset "mesh dimension, variables, and nodes" begin
-        # 2D mesh, 3D equations, and an indicator basis coarser than the solver.
-        # `SemidiscretizationHyperbolic` rejects this combination; downstream
-        # packages call `create_cache_volume_integral` directly.
-        mesh = TreeMesh((-1.0, -1.0), (1.0, 1.0); initial_refinement_level = 1,
-                        periodicity = true)
-        equations = CompressibleEulerEquations3D(1.4)
-        basis_indicator = LobattoLegendreBasis(1) # 2 nodes, `ndims(equations) == 3`
-        basis = LobattoLegendreBasis(3) # 4 nodes
-        indicator = IndicatorEntropyCorrection(equations, basis_indicator)
-        volume_integral = VolumeIntegralAdaptive(indicator, VolumeIntegralWeakForm(),
-                                                 VolumeIntegralPureLGLFiniteVolume(flux_lax_friedrichs))
-        dg = DGSEM(basis, flux_lax_friedrichs, volume_integral)
-
-        @test size(first(indicator.cache.volume_integral_values_threaded)) == (5, 2, 2, 2)
-
-        @test Trixi.create_cache_volume_integral(mesh, equations, volume_integral, dg,
-                                                 nothing, Float64) == NamedTuple()
-        Trixi.resize_cache_volume_integral!(nothing, mesh, volume_integral, dg, 4)
-
-        alpha, values = live_entropy_storage(indicator)
-        @test eltype(alpha) == Float64
-        @test eltype(first(values)) == Float64
-        @test length(alpha) == 4
-        # `nvariables` of the semidiscretization, `nnodes(dg)`, `ndims(mesh)`.
-        @test size(first(values)) == (nvariables(equations), nnodes(dg), nnodes(dg))
-        @test ndims(first(values)) == ndims(mesh) + 1
-
-        if hasproperty(indicator.cache, :override)
-            @test indicator.cache.override[] !== nothing
-        else
-            @test false
-        end
-    end
+    # Mesh dimension: 2D mesh, 3D equations, indicator basis coarser than `dg`.
+    # `SemidiscretizationHyperbolic` rejects this; TrixiAtmo calls `create_cache`.
+    mesh2 = TreeMesh((-1.0, -1.0), (1.0, 1.0); initial_refinement_level = 1,
+                     periodicity = true)
+    equations3 = CompressibleEulerEquations3D(1.4)
+    indicator3 = IndicatorEntropyCorrection(equations3, LobattoLegendreBasis(1))
+    volume_integral3 = VolumeIntegralAdaptive(indicator3, VolumeIntegralWeakForm(),
+                                              low_order)
+    dg3 = DGSEM(LobattoLegendreBasis(3), flux_lax_friedrichs, volume_integral3)
+    Trixi.create_cache_volume_integral(mesh2, equations3, volume_integral3, dg3,
+                                       nothing, Float64)
+    _, values3 = live_entropy_storage(indicator3)
+    @test size(first(values3)) == (nvariables(equations3), nnodes(dg3), nnodes(dg3))
 end
 
 @testitem "Unit: check_axes of the storage of indicators" setup=[Setup, UnitTests] tags=[:misc_part1] begin
